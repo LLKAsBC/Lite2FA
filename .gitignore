@@ -1,0 +1,25 @@
+# 依赖与构建产物（不需要提交到 Git）
+node_modules/
+dist/
+dist-portable/
+dist-android/
+release-v*/
+src-tauri/target/
+src-tauri/gen/
+*.AppImage
+*.apk
+*.exe
+*.zip
+
+# 2FA 敏感数据与密钥（严禁提交到仓库）
+lite2fa-data/
+vault.json
+*.l2fa
+*.keystore
+*.jks
+.env
+.env.*
+
+# 系统杂项
+.DS_Store
+.directory

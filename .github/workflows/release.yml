@@ -1,0 +1,157 @@
+name: Build Lite2FA (Linux AppImage / Windows Portable / Android APK)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            file
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Linux AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: npx tauri build --bundles appimage
+
+      - name: Upload Linux AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lite2FA-linux-x64-AppImage
+          path: src-tauri/target/release/bundle/appimage/*.AppImage
+
+  build-windows-portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Windows binary
+        run: npx tauri build --no-bundle
+
+      - name: Package portable single-file zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-portable | Out-Null
+          Copy-Item src-tauri\target\release\lite2fa.exe dist-portable\Lite2FA.exe
+          Compress-Archive -Path dist-portable\Lite2FA.exe -DestinationPath Lite2FA-windows-x64-portable.zip -Force
+
+      - name: Upload Windows Portable
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lite2FA-windows-x64-portable
+          path: Lite2FA-windows-x64-portable.zip
+
+  build-android-apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK & Build Tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize & Build Android APK
+        run: |
+          npx tauri android init --ci
+          npx tauri android build --apk --target aarch64
+
+      - name: Locate & Sign/Copy APK
+        run: |
+          mkdir -p dist-android
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk/universal -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          fi
+          echo "Found APK: $APK"
+          # If unsigned, sign with an ephemeral release debug keystore so Android can install directly
+          if [[ "$APK" == *"unsigned"* ]]; then
+            keytool -genkey -v -keystore /tmp/lite2fa.keystore -alias lite2fa \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass lite2fa123 -keypass lite2fa123 \
+              -dname "CN=Lite2FA, OU=Personal, O=Lite2FA, L=Local, ST=Local, C=CN"
+            $ANDROID_HOME/build-tools/34.0.0/zipalign -p -f 4 "$APK" /tmp/aligned.apk
+            $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
+              --ks /tmp/lite2fa.keystore --ks-pass pass:lite2fa123 --key-pass pass:lite2fa123 \
+              --out dist-android/Lite2FA-android-arm64.apk /tmp/aligned.apk
+          else
+            cp "$APK" dist-android/Lite2FA-android-arm64.apk
+          fi
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lite2FA-android-arm64-apk
+          path: dist-android/*.apk
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-appimage, build-windows-portable, build-android-apk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
