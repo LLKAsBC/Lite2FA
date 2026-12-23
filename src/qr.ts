@@ -145,6 +145,30 @@ export async function decodeQrFromBlob(blob: Blob): Promise<string | null> {
   return null;
 }
 
+export async function decodeQrFromVideoFrame(
+  video: HTMLVideoElement,
+  workCanvas: HTMLCanvasElement,
+): Promise<string | null> {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (vw <= 0 || vh <= 0) return null;
+
+  const nativeRes = await tryNativeBarcodeDetector(video);
+  if (nativeRes) return nativeRes;
+
+  const scale = Math.min(1, 960 / Math.max(vw, vh));
+  const w = Math.max(1, Math.round(vw * scale));
+  const h = Math.max(1, Math.round(vh * scale));
+  if (workCanvas.width !== w || workCanvas.height !== h) {
+    workCanvas.width = w;
+    workCanvas.height = h;
+  }
+  const ctx = workCanvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0, w, h);
+  return runJsQrOnCanvas(workCanvas);
+}
+
 export async function renderQrToCanvas(
   canvas: HTMLCanvasElement,
   text: string,

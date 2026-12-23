@@ -112,6 +112,7 @@ jobs:
       - name: Initialize & Build Android APK
         run: |
           npx tauri android init --ci
+          node scripts/patch-android.mjs
           npx tauri android build --apk --target aarch64
 
       - name: Locate & Sign/Copy APK

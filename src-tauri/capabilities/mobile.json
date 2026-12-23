@@ -1,9 +1,0 @@
-{
-  "identifier": "mobile",
-  "description": "Mobile barcode scanner capability for Android and iOS",
-  "windows": ["main"],
-  "platforms": ["android", "iOS"],
-  "permissions": [
-    "barcode-scanner:default"
-  ]
-}

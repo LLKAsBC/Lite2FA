@@ -408,16 +408,10 @@ fn import_backup(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[allow(unused_mut)]
-    let mut builder = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init());
-
-    #[cfg(mobile)]
-    {
-        builder = builder.plugin(tauri_plugin_barcode_scanner::init());
-    }
 
     builder
         .setup(|app| {

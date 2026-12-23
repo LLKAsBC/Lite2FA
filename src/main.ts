@@ -1,16 +1,14 @@
 import "./style.css";
 import { invoke } from "@tauri-apps/api/core";
 import { readImage, readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import {
-  cancel as cancelScan,
-  checkPermissions,
-  Format,
-  requestPermissions,
-  scan,
-} from "@tauri-apps/plugin-barcode-scanner";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
-import { decodeQrFromBlob, decodeQrFromRgba, renderQrToCanvas } from "./qr";
+import {
+  decodeQrFromBlob,
+  decodeQrFromRgba,
+  decodeQrFromVideoFrame,
+  renderQrToCanvas,
+} from "./qr";
 import type {
   AddAccountInput,
   Algorithm,
@@ -43,14 +41,26 @@ const state = {
   lastTickSecond: -1,
 };
 
+let cameraStream: MediaStream | null = null;
+let scanLoopTimer = 0;
+let scanBusy = false;
+const scanWorkCanvas = document.createElement("canvas");
+
 const appEl = document.getElementById("app")!;
 
-// Hidden file inputs for gallery/image QR import and encrypted backup import
+// Hidden file inputs: gallery picker, native system camera capture fallback, and encrypted backup import
 const qrFileInput = document.createElement("input");
 qrFileInput.type = "file";
 qrFileInput.accept = "image/*";
 qrFileInput.className = "hidden";
 document.body.appendChild(qrFileInput);
+
+const cameraCaptureInput = document.createElement("input");
+cameraCaptureInput.type = "file";
+cameraCaptureInput.accept = "image/*";
+cameraCaptureInput.setAttribute("capture", "environment");
+cameraCaptureInput.className = "hidden";
+document.body.appendChild(cameraCaptureInput);
 
 const backupFileInput = document.createElement("input");
 backupFileInput.type = "file";
@@ -61,6 +71,22 @@ document.body.appendChild(backupFileInput);
 function isMobile(): boolean {
   const p = state.status?.platform;
   return p === "android" || p === "ios";
+}
+
+function formatError(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message || err.name;
+  if (err && typeof err === "object") {
+    const obj = err as Record<string, unknown>;
+    if (typeof obj.message === "string" && obj.message.trim()) return obj.message;
+    if (typeof obj.error === "string" && obj.error.trim()) return obj.error;
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return "未知错误";
+    }
+  }
+  return String(err ?? "未知错误");
 }
 
 function escapeHtml(text: string): string {
@@ -78,6 +104,16 @@ function formatCode(code: string): string {
   return code;
 }
 
+function isEffectiveDark(): boolean {
+  const current = document.documentElement.getAttribute("data-theme");
+  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  return current ? current === "dark" : prefersDark;
+}
+
+function themeButtonLabel(): string {
+  return isEffectiveDark() ? "浅色" : "深色";
+}
+
 function showToast(message: string, isError = false): void {
   let toast = document.getElementById("lite2fa-toast");
   if (!toast) {
@@ -90,7 +126,7 @@ function showToast(message: string, isError = false): void {
   window.clearTimeout(state.toastTimer);
   state.toastTimer = window.setTimeout(() => {
     toast?.remove();
-  }, 2600);
+  }, 2800);
 }
 
 function initTheme(): void {
@@ -101,10 +137,7 @@ function initTheme(): void {
 }
 
 function toggleTheme(): void {
-  const current = document.documentElement.getAttribute("data-theme");
-  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const effectiveDark = current ? current === "dark" : prefersDark;
-  const next = effectiveDark ? "light" : "dark";
+  const next = isEffectiveDark() ? "light" : "dark";
   document.documentElement.setAttribute("data-theme", next);
   localStorage.setItem("lite2fa-theme", next);
   render();
@@ -151,7 +184,7 @@ function updateLiveCardsDom(): void {
       codeEl.className = `totp-code ${urgentClass}`.trim();
     }
     if (remEl) {
-      remEl.textContent = `${acc.remaining}s`;
+      remEl.textContent = `剩余 ${acc.remaining}s`;
       remEl.className = `countdown-text ${urgentClass}`.trim();
     }
     if (barEl) {
@@ -191,7 +224,7 @@ async function handleDecodedQrText(raw: string, sourceHint: string): Promise<voi
     render();
     showToast("二维码识别成功，请确认后保存");
   } catch (err) {
-    showToast(`识别到的内容不是有效的 2FA 密钥：${String(err)}`, true);
+    showToast(`识别到的内容不是有效的 2FA 密钥：${formatError(err)}`, true);
   }
 }
 
@@ -200,12 +233,12 @@ async function handleImageBlob(blob: Blob, sourceHint: string): Promise<void> {
   try {
     const decoded = await decodeQrFromBlob(blob);
     if (!decoded) {
-      showToast("未在图片中检测到二维码，请确保截图完整清晰", true);
+      showToast("未在图片中检测到二维码，请确保二维码清晰完整", true);
       return;
     }
     await handleDecodedQrText(decoded, sourceHint);
   } catch (err) {
-    showToast(`图片解析失败：${String(err)}`, true);
+    showToast(`图片解析失败：${formatError(err)}`, true);
   }
 }
 
@@ -258,57 +291,104 @@ async function pasteFromDesktopClipboard(): Promise<void> {
   showToast("剪贴板中没有可用的二维码图片或 2FA 密钥", true);
 }
 
-async function startMobileCameraScan(): Promise<void> {
-  if (!state.status || state.status.locked) return;
-  try {
-    let perm = await checkPermissions();
-    if (perm !== "granted") {
-      perm = await requestPermissions();
+function stopCameraResources(): void {
+  window.clearInterval(scanLoopTimer);
+  scanLoopTimer = 0;
+  scanBusy = false;
+  if (cameraStream) {
+    for (const track of cameraStream.getTracks()) {
+      track.stop();
     }
-    if (perm !== "granted") {
-      showToast("未授予相机权限，可在系统设置中开启或改用「图库选图」", true);
-      return;
-    }
-
-    state.scanning = true;
-    document.documentElement.classList.add("scanner-active");
-    document.body.classList.add("scanner-active");
-    render();
-
-    const result = await scan({
-      windowed: true,
-      cameraDirection: "back",
-      formats: [Format.QRCode],
-    });
-
-    await stopMobileCameraScan(false);
-    if (result?.content) {
-      await handleDecodedQrText(result.content, "来自相机扫码");
-    }
-  } catch (err) {
-    await stopMobileCameraScan(false);
-    const msg = String(err);
-    if (!msg.toLowerCase().includes("cancel")) {
-      showToast(`扫码未完成：${msg}`, true);
-    }
+    cameraStream = null;
   }
 }
 
-async function stopMobileCameraScan(invokeCancel = true): Promise<void> {
-  if (invokeCancel) {
-    try {
-      await cancelScan();
-    } catch {
-      // Ignore if scanner already stopped
-    }
-  }
+function stopMobileCameraScan(): void {
+  stopCameraResources();
   state.scanning = false;
-  document.documentElement.classList.remove("scanner-active");
-  document.body.classList.remove("scanner-active");
   render();
 }
 
+function triggerSystemCameraPhoto(): void {
+  stopCameraResources();
+  if (state.scanning) {
+    state.scanning = false;
+    render();
+  }
+  cameraCaptureInput.value = "";
+  cameraCaptureInput.click();
+}
+
+async function startMobileCameraScan(): Promise<void> {
+  if (!state.status || state.status.locked) return;
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast("当前设备不支持实时取景，已切换系统相机拍照识码");
+    triggerSystemCameraPhoto();
+    return;
+  }
+
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+      audio: false,
+    });
+  } catch (err) {
+    stopCameraResources();
+    const detail = formatError(err);
+    const denied =
+      detail.toLowerCase().includes("denied") ||
+      detail.toLowerCase().includes("notallowed");
+    if (denied) {
+      showToast("未授予相机权限，已切换系统拍照或可在设置中允许相机权限", true);
+    } else {
+      showToast(`实时相机启动失败（${detail}），已切换系统拍照识码`);
+    }
+    triggerSystemCameraPhoto();
+    return;
+  }
+
+  state.scanning = true;
+  render();
+
+  const video = document.getElementById("scanner-video") as HTMLVideoElement | null;
+  if (!video || !cameraStream) {
+    stopMobileCameraScan();
+    return;
+  }
+
+  video.srcObject = cameraStream;
+  try {
+    await video.play();
+  } catch {
+    // Autoplay attribute handles playback on Android WebView
+  }
+
+  scanLoopTimer = window.setInterval(async () => {
+    if (!state.scanning || scanBusy || !video || video.readyState < 2) return;
+    scanBusy = true;
+    try {
+      const decoded = await decodeQrFromVideoFrame(video, scanWorkCanvas);
+      if (decoded && state.scanning) {
+        stopMobileCameraScan();
+        await handleDecodedQrText(decoded, "来自相机扫码");
+      }
+    } catch {
+      // Keep scanning next frame
+    } finally {
+      scanBusy = false;
+    }
+  }, 220);
+}
+
 function triggerImagePicker(): void {
+  if (state.scanning) {
+    stopMobileCameraScan();
+  }
   qrFileInput.value = "";
   qrFileInput.click();
 }
@@ -316,10 +396,13 @@ function triggerImagePicker(): void {
 qrFileInput.addEventListener("change", async () => {
   const file = qrFileInput.files?.[0];
   if (!file) return;
-  if (state.scanning) {
-    await stopMobileCameraScan(true);
-  }
   await handleImageBlob(file, isMobile() ? "来自手机图库" : "来自本地图片");
+});
+
+cameraCaptureInput.addEventListener("change", async () => {
+  const file = cameraCaptureInput.files?.[0];
+  if (!file) return;
+  await handleImageBlob(file, "来自相机拍照");
 });
 
 // Desktop global paste handler (Ctrl+V / Cmd+V)
@@ -354,8 +437,6 @@ window.addEventListener("paste", async (e: ClipboardEvent) => {
     }
   }
 
-  // On Linux WebKitGTK (Wayland), DOM paste sometimes omits clipboard image blobs:
-  // If user is not typing inside an input field, fall back to Tauri native clipboard image reader.
   if (!inTextInput) {
     const plain = e.clipboardData?.getData("text/plain")?.trim();
     if (plain && plain.toLowerCase().startsWith("otpauth://")) {
@@ -368,11 +449,10 @@ window.addEventListener("paste", async (e: ClipboardEvent) => {
   }
 });
 
-// Desktop shortcut fallback when Ctrl+V doesn't fire DOM paste on image-only Wayland clipboard
-window.addEventListener("keydown", async (e: KeyboardEvent) => {
+window.addEventListener("keydown", (e: KeyboardEvent) => {
   if (e.key === "Escape") {
     if (state.scanning) {
-      await stopMobileCameraScan(true);
+      stopMobileCameraScan();
       return;
     }
     if (state.modal.type !== "none") {
@@ -453,7 +533,6 @@ async function handleExportBackup(passphrase: string): Promise<void> {
       return;
     }
 
-    // Mobile WebView download fallback
     const blob = new Blob([content], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -465,7 +544,7 @@ async function handleExportBackup(passphrase: string): Promise<void> {
     URL.revokeObjectURL(url);
     showToast("已导出加密备份文件");
   } catch (err) {
-    showToast(`导出失败：${String(err)}`, true);
+    showToast(`导出失败：${formatError(err)}`, true);
   }
 }
 
@@ -486,7 +565,7 @@ backupFileInput.addEventListener("change", async () => {
     render();
     showToast(`导入成功：新增 ${res.added} 个，跳过重复 ${res.skipped} 个`);
   } catch (err) {
-    showToast(`导入失败：${String(err)}`, true);
+    showToast(`导入失败：${formatError(err)}`, true);
   }
 });
 
@@ -498,7 +577,7 @@ function renderLockView(): string {
           <div class="brand-mark">2FA</div>
           <span class="brand-title">Lite2FA</span>
         </div>
-        <button class="btn btn-ghost" id="btn-theme" title="切换主题">主题</button>
+        <button class="btn btn-ghost" id="btn-theme" title="切换深浅主题">${themeButtonLabel()}</button>
       </div>
       <form class="center-panel" id="unlock-form">
         <h2>密钥库已加密锁定</h2>
@@ -516,11 +595,13 @@ function renderLockView(): string {
 function renderScannerOverlay(): string {
   return `
     <div class="scanner-overlay">
+      <video id="scanner-video" class="scanner-video" autoplay playsinline muted></video>
       <div class="scanner-top">将 GitHub 或其他网站的 2FA 二维码对准框内</div>
       <div class="scanner-frame"></div>
       <div class="scanner-actions">
-        <button class="btn" id="btn-scan-gallery">从图库选图</button>
-        <button class="btn" id="btn-scan-cancel">取消扫码</button>
+        <button type="button" class="btn" id="btn-scan-photo">系统拍照</button>
+        <button type="button" class="btn" id="btn-scan-gallery">图库选图</button>
+        <button type="button" class="btn" id="btn-scan-cancel">取消</button>
       </div>
     </div>
   `;
@@ -618,7 +699,7 @@ function renderModal(): string {
       <div class="modal-backdrop" id="modal-backdrop">
         <div class="modal">
           <div class="modal-header">
-            <h3>迁移二维码</h3>
+            <h3>导出迁移二维码</h3>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-close">关闭</button>
           </div>
           <div class="qr-preview-wrap">
@@ -629,7 +710,7 @@ function renderModal(): string {
             </div>
           </div>
           <div class="modal-footer">
-            <button type="button" class="btn btn-secondary" id="btn-copy-uri">复制链接</button>
+            <button type="button" class="btn btn-secondary" id="btn-copy-uri">复制密钥链接</button>
             <button type="button" class="btn btn-primary" id="btn-modal-cancel">完成</button>
           </div>
         </div>
@@ -686,7 +767,7 @@ function renderModal(): string {
                 <input id="cur-master-pwd" type="password" placeholder="输入当前主密码" required />
               </div>
               <div class="field">
-                <label for="chg-master-pwd">新主密码（留空则不修改，仅用于下方关闭）</label>
+                <label for="chg-master-pwd">新主密码（修改密码时填写）</label>
                 <input id="chg-master-pwd" type="password" minlength="4" placeholder="输入新主密码" />
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -742,14 +823,14 @@ function renderMainView(): string {
                     ${acc.label ? `<div class="card-label">${escapeHtml(acc.label)}</div>` : ""}
                   </div>
                   <div class="card-actions">
-                    <button type="button" class="btn btn-ghost btn-sm" data-action="qr" data-id="${acc.id}" title="显示迁移二维码">码</button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-action="edit" data-id="${acc.id}" title="编辑">编</button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-action="delete" data-id="${acc.id}" title="删除">删</button>
+                    <button type="button" class="card-action-btn" data-action="qr" data-id="${acc.id}" title="显示此账号的迁移二维码">二维码</button>
+                    <button type="button" class="card-action-btn" data-action="edit" data-id="${acc.id}" title="编辑名称">编辑</button>
+                    <button type="button" class="card-action-btn danger" data-action="delete" data-id="${acc.id}" title="删除此账号">删除</button>
                   </div>
                 </div>
                 <div class="card-body">
                   <div class="totp-code ${urgentClass}" data-code-id="${acc.id}">${formatCode(acc.code)}</div>
-                  <div class="countdown-text ${urgentClass}" data-rem-id="${acc.id}">${acc.remaining}s</div>
+                  <div class="countdown-text ${urgentClass}" data-rem-id="${acc.id}">剩余 ${acc.remaining}s</div>
                 </div>
                 <div class="progress-track">
                   <div class="progress-fill ${urgentClass}" data-bar-id="${acc.id}" style="width:${pct}%"></div>
@@ -762,13 +843,13 @@ function renderMainView(): string {
         ? `
           <div class="center-panel">
             <h2>还没有 2FA 账号</h2>
-            <p>离线本地生成验证码，点击验证码即可一键复制</p>
+            <p>离线本地生成验证码，点击卡片即可一键复制</p>
             <div class="quick-steps">
               <div><strong>绑定 GitHub 2FA 只需 3 步：</strong></div>
               <div>1. 打开 GitHub → Settings → Password and authentication → Enable 2FA</div>
               <div>2. ${
                 mobile
-                  ? "点击上方「相机扫码」直接扫页面二维码，或截图后点「图库选图」"
+                  ? "点击上方「相机扫码」直接扫二维码，或截图后点「图库选图」"
                   : "截图 GitHub 二维码，回到本窗口按 <strong>Ctrl+V</strong> 直接粘贴，或点「粘贴截图」"
               }</div>
               <div>3. 将生成的 6 位验证码填回 GitHub，并妥善保存官方恢复码（Recovery codes）</div>
@@ -791,7 +872,7 @@ function renderMainView(): string {
 
   const modeBadge =
     st.storageMode === "portable"
-      ? `<span class="badge ok" title="${escapeHtml(st.storagePath)}">便携</span>`
+      ? `<span class="badge ok" title="${escapeHtml(st.storagePath)}">便携模式</span>`
       : "";
 
   return `
@@ -804,7 +885,7 @@ function renderMainView(): string {
         </div>
         <div class="topbar-actions">
           ${st.encrypted ? `<button class="btn btn-ghost btn-sm" id="btn-lock">锁定</button>` : ""}
-          <button class="btn btn-ghost btn-sm" id="btn-theme">主题</button>
+          <button class="btn btn-ghost btn-sm" id="btn-theme" title="切换深浅主题">${themeButtonLabel()}</button>
           <button class="btn btn-secondary btn-sm" id="btn-settings">设置</button>
         </div>
       </div>
@@ -822,8 +903,8 @@ function renderMainView(): string {
         </div>
         ${
           !mobile
-            ? `<div class="hint-bar"><span>支持随时 Ctrl+V 粘贴截图或拖入二维码图片</span><span>点击卡片即复制</span></div>`
-            : `<div class="hint-bar"><span>完全离线运行</span><span>点击卡片即复制验证码</span></div>`
+            ? `<div class="hint-bar"><span>支持随时 Ctrl+V 粘贴截图或拖入二维码图片</span><span>点击卡片复制验证码</span></div>`
+            : `<div class="hint-bar"><span>完全离线运行</span><span>点击卡片复制验证码</span></div>`
         }
       </div>
 
@@ -840,7 +921,10 @@ function render(): void {
     appEl.innerHTML = renderScannerOverlay();
     document
       .getElementById("btn-scan-cancel")
-      ?.addEventListener("click", () => stopMobileCameraScan(true));
+      ?.addEventListener("click", () => stopMobileCameraScan());
+    document
+      .getElementById("btn-scan-photo")
+      ?.addEventListener("click", () => triggerSystemCameraPhoto());
     document
       .getElementById("btn-scan-gallery")
       ?.addEventListener("click", () => triggerImagePicker());
@@ -875,7 +959,7 @@ function bindLockEvents(): void {
       render();
       showToast("已解锁");
     } catch (err) {
-      showToast(String(err), true);
+      showToast(formatError(err), true);
       pwdInput.select();
     }
   });
@@ -895,7 +979,7 @@ function bindMainEvents(): void {
       render();
       showToast("已锁定");
     } catch (err) {
-      showToast(String(err), true);
+      showToast(formatError(err), true);
     }
   });
 
@@ -925,7 +1009,6 @@ function bindMainEvents(): void {
     render();
   });
 
-  // Card click to copy & action buttons
   document.querySelectorAll<HTMLElement>(".totp-card").forEach((card) => {
     card.addEventListener("click", async (e) => {
       const target = e.target as HTMLElement;
@@ -946,7 +1029,7 @@ function bindMainEvents(): void {
             state.modal = { type: "qr", account: acc, uri };
             render();
           } catch (err) {
-            showToast(String(err), true);
+            showToast(formatError(err), true);
           }
         } else if (action === "delete") {
           const ok = window.confirm(
@@ -960,7 +1043,7 @@ function bindMainEvents(): void {
             render();
             showToast("已删除账号");
           } catch (err) {
-            showToast(String(err), true);
+            showToast(formatError(err), true);
           }
         }
         return;
@@ -1032,7 +1115,7 @@ function bindModalEvents(): void {
         render();
         showToast("已保存 2FA 账号");
       } catch (err) {
-        showToast(String(err), true);
+        showToast(formatError(err), true);
       }
     });
   } else if (state.modal.type === "edit") {
@@ -1048,7 +1131,7 @@ function bindModalEvents(): void {
         render();
         showToast("已更新");
       } catch (err) {
-        showToast(String(err), true);
+        showToast(formatError(err), true);
       }
     });
   } else if (state.modal.type === "qr") {
@@ -1058,7 +1141,7 @@ function bindModalEvents(): void {
       renderQrToCanvas(canvas, uri).catch(() => showToast("二维码渲染失败", true));
     }
     document.getElementById("btn-copy-uri")?.addEventListener("click", () => {
-      copyString(uri, "已复制 otpauth:// 链接");
+      copyString(uri, "已复制密钥链接");
     });
   } else if (state.modal.type === "settings") {
     document.getElementById("btn-copy-path")?.addEventListener("click", () => {
@@ -1080,7 +1163,7 @@ function bindModalEvents(): void {
         render();
         showToast("已开启主密码加密保护");
       } catch (err) {
-        showToast(String(err), true);
+        showToast(formatError(err), true);
       }
     });
 
@@ -1103,7 +1186,7 @@ function bindModalEvents(): void {
         render();
         showToast("主密码已更新");
       } catch (err) {
-        showToast(String(err), true);
+        showToast(formatError(err), true);
       }
     });
 
@@ -1122,7 +1205,7 @@ function bindModalEvents(): void {
         render();
         showToast("已关闭主密码保护");
       } catch (err) {
-        showToast(String(err), true);
+        showToast(formatError(err), true);
       }
     });
 
@@ -1156,7 +1239,7 @@ async function bootstrap(): Promise<void> {
     render();
     startTicker();
   } catch (err) {
-    appEl.innerHTML = `<div class="app-shell"><div class="center-panel"><h2>初始化失败</h2><p>${escapeHtml(String(err))}</p></div></div>`;
+    appEl.innerHTML = `<div class="app-shell"><div class="center-panel"><h2>初始化失败</h2><p>${escapeHtml(formatError(err))}</p></div></div>`;
   }
 }
 

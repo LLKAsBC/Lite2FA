@@ -37,6 +37,7 @@ cd "$PROJECT_DIR"
 if [[ ! -d "src-tauri/gen/android" ]]; then
   npx tauri android init --ci
 fi
+node scripts/patch-android.mjs
 
 npx tauri android build --apk --target aarch64
 # 构建完成后立即停止 Gradle 后台进程，释放内存

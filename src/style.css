@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg: #f4f6f9;
   --surface: #ffffff;
   --surface-subtle: #eef1f6;
@@ -19,6 +20,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #0f131a;
     --surface: #171c26;
     --surface-subtle: #202736;
@@ -37,6 +39,7 @@
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0f131a;
   --surface: #171c26;
   --surface-subtle: #202736;
@@ -313,8 +316,28 @@ button {
 .card-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex-shrink: 0;
+}
+
+.card-action-btn {
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 7px;
+  color: var(--text-muted);
+  background: var(--surface-subtle);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.card-action-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.card-action-btn.danger:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .card-body {
@@ -483,6 +506,26 @@ button {
   outline: none;
 }
 
+.field select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: var(--bg);
+  color: var(--text);
+  padding-right: 28px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
+    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position:
+    calc(100% - 14px) 50%,
+    calc(100% - 9px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
+.field select option {
+  background-color: var(--surface);
+  color: var(--text);
+}
+
 .field input:focus,
 .field select:focus,
 .field textarea:focus {
@@ -568,7 +611,7 @@ button {
   box-shadow: var(--shadow);
 }
 
-/* Mobile Camera Scanner Overlay */
+/* Mobile Camera Scanner Overlay (in-app WebRTC live video, zero GMS dependency) */
 .scanner-overlay {
   position: fixed;
   inset: 0;
@@ -577,7 +620,24 @@ button {
   flex-direction: column;
   justify-content: space-between;
   padding: calc(20px + env(safe-area-inset-top)) 20px calc(28px + env(safe-area-inset-bottom));
-  background: transparent;
+  background: #000;
+  overflow: hidden;
+}
+
+.scanner-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 0;
+}
+
+.scanner-top,
+.scanner-frame,
+.scanner-actions {
+  position: relative;
+  z-index: 1;
 }
 
 .scanner-top {
@@ -600,11 +660,12 @@ button {
 .scanner-actions {
   display: flex;
   justify-content: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .scanner-actions .btn {
-  padding: 11px 18px;
+  padding: 11px 16px;
   background: rgba(17, 24, 39, 0.82);
   color: #fff;
   border: 1px solid rgba(255, 255, 255, 0.25);

@@ -18,7 +18,8 @@
         "height": 700,
         "minWidth": 360,
         "minHeight": 520,
-        "resizable": true
+        "resizable": true,
+        "useHttpsScheme": true
       }
     ],
     "security": {

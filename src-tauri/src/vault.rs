@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use tauri::Manager;
 
 const VAULT_FILE_NAME: &str = "vault.json";
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const PORTABLE_DIR_NAME: &str = "lite2fa-data";
 
 #[derive(Debug, Clone)]
@@ -46,6 +47,7 @@ pub struct BackupEnvelope {
     pub ciphertext: String,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn dir_is_writable(dir: &Path) -> bool {
     if fs::create_dir_all(dir).is_err() {
         return false;
