@@ -30,12 +30,12 @@ npm install
 ./scripts/build-android.sh
 ```
 
-三端产物统一输出到 `release-v1.0.0/`。
+三端产物统一输出到 `release-v1.1.0/`。
 
 ## 三端自动构建（GitHub Actions）
 
 将仓库推送到 GitHub 后：
-- 手动在 **Actions → Build Lite2FA → Run workflow** 触发，或推送 `v1.0.0` 等 tag；
+- 手动在 **Actions → Build Lite2FA → Run workflow** 触发，或推送 `v1.1.0` 等 tag；
 - 自动同时产出：
   - `Lite2FA-linux-x64-AppImage`（Linux `.AppImage`）
   - `Lite2FA-windows-x64-portable`（Windows 单文件便携 `.exe`）

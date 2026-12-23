@@ -15,7 +15,10 @@ exec distrobox enter tauri-dev -- bash -lc "
   cd \"$PROJECT_DIR\"
   npx tauri build --bundles appimage
   mkdir -p \"$OUT_DIR\"
-  SRC=\"\$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)\"
+  SRC=\"\$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*_${VERSION}_*.AppImage' | head -n 1)\"
+  if [[ -z \"\$SRC\" ]]; then
+    SRC=\"\$(ls -t src-tauri/target/release/bundle/appimage/*.AppImage | head -n 1)\"
+  fi
   cp \"\$SRC\" \"$OUT_DIR/$OUT_NAME\"
   chmod +x \"$OUT_DIR/$OUT_NAME\"
   echo \"Done: $OUT_DIR/$OUT_NAME\"
